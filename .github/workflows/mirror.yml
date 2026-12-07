@@ -11,13 +11,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
       - name: Download and merge videos
         run: |
           cat > /tmp/mirror.py <<'PYEOF'
-          import json, os, subprocess, time
+          import json, os, subprocess, time, traceback
           from urllib.request import Request, urlopen
           from urllib.parse import urljoin
           from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "/tmp/summary.txt")
+          def log(*a):
+              msg = " ".join(str(x) for x in a)
+              print(msg, flush=True)
+              try:
+                  with open(SUMMARY, "a") as f:
+                      f.write(msg + "\n")
+              except Exception:
+                  pass
 
           LIC = "1fc39ad0dde84595b53f6ae47bafd68c"
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -38,15 +54,21 @@ jobs:
                       with urlopen(req, timeout=timeout) as r:
                           return r.read()
                   except Exception as e:
-                      print("  retry %d %s" % (i + 1, type(e).__name__), flush=True)
+                      log("  retry %d %s" % (i + 1, type(e).__name__))
                       time.sleep(3 + i * 2)
               return b""
 
           def get_segs(vid):
               b = fetch("https://video.fifatrainingcentre.com/api/v2/content/%s/access/hls" % vid, BODY)
+              log("  api bytes=%d head=%s" % (len(b), b[:80]))
               if not b:
-                  return None, "api fail"
-              master = json.loads(b.decode("utf-8", "ignore"))["data"]["stream"].replace("\\/", "/")
+                  return None, "api empty"
+              try:
+                  data = json.loads(b.decode("utf-8", "ignore"))
+                  master = data["data"]["stream"].replace("\\/", "/")
+              except Exception as e:
+                  log("  API PARSE FAIL", type(e).__name__, str(e)[:150])
+                  return None, "api parse " + type(e).__name__
               pl = fetch(master).decode("utf-8", "ignore")
               lines = pl.splitlines()
               u720 = None
@@ -75,54 +97,60 @@ jobs:
                   time.sleep(2 + k)
               return i, "FAIL"
 
+          log("### FIFA CCF MIRROR START")
           os.makedirs("out", exist_ok=True)
           os.makedirs("work", exist_ok=True)
           report = []
           for name, vid, outname in VIDS:
-              print("==== %s v%s ====" % (name, vid), flush=True)
-              segs, err = get_segs(vid)
-              if not segs:
-                  print("  FAIL", err, flush=True)
-                  report.append((name, "FAIL " + err))
-                  continue
-              print("  segs=%d" % len(segs), flush=True)
-              d = os.path.join("work", name)
-              os.makedirs(d, exist_ok=True)
-              with ThreadPoolExecutor(max_workers=6) as ex:
-                  futs = [ex.submit(dl, (d, i, segs[i])) for i in range(len(segs))]
-                  bad = []
-                  for f in as_completed(futs):
-                      i, st = f.result()
-                      if st == "FAIL":
-                          bad.append(i)
-              print("  downloaded=%d failed=%d" % (len(segs) - len(bad), len(bad)), flush=True)
-              if bad:
-                  report.append((name, "FAIL segs %s" % bad[:10]))
-                  continue
-              cat = os.path.join(d, "concat.txt")
-              base = os.path.abspath(d).replace("\\", "/")
-              with open(cat, "w") as f:
-                  for i in range(len(segs)):
-                      f.write("file '%s/s%03d.ts'\n" % (base, i))
-              out = os.path.join("out", outname + ".mp4")
-              r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                                  "-i", cat, "-c", "copy", "-bsf:a", "aac_adtstoasc", out],
-                                 capture_output=True)
-              if r.returncode == 0 and os.path.exists(out):
-                  sz = os.path.getsize(out) / 1048576
-                  print("  MERGED %.1fMB" % sz, flush=True)
-                  report.append((name, "OK %.1fMB" % sz))
-              else:
-                  print("  MERGE FAIL", r.stderr.decode("utf-8", "ignore")[:300], flush=True)
-                  report.append((name, "MERGE FAIL"))
+              log("==== %s v%s ====" % (name, vid))
+              try:
+                  segs, err = get_segs(vid)
+                  if not segs:
+                      log("  FAIL", err)
+                      report.append((name, "FAIL " + err))
+                      continue
+                  log("  segs=%d" % len(segs))
+                  d = os.path.join("work", name)
+                  os.makedirs(d, exist_ok=True)
+                  with ThreadPoolExecutor(max_workers=6) as ex:
+                      futs = [ex.submit(dl, (d, i, segs[i])) for i in range(len(segs))]
+                      bad = []
+                      for f in as_completed(futs):
+                          i, st = f.result()
+                          if st == "FAIL":
+                              bad.append(i)
+                  log("  downloaded=%d failed=%d" % (len(segs) - len(bad), len(bad)))
+                  if bad:
+                      report.append((name, "FAIL segs %s" % bad[:10]))
+                      continue
+                  cat = os.path.join(d, "concat.txt")
+                  base = os.path.abspath(d).replace("\\", "/")
+                  with open(cat, "w") as f:
+                      for i in range(len(segs)):
+                          f.write("file '%s/s%03d.ts'\n" % (base, i))
+                  out = os.path.join("out", outname + ".mp4")
+                  r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                                      "-i", cat, "-c", "copy", "-bsf:a", "aac_adtstoasc", out],
+                                     capture_output=True)
+                  if r.returncode == 0 and os.path.exists(out):
+                      sz = os.path.getsize(out) / 1048576
+                      log("  MERGED %.1fMB" % sz)
+                      report.append((name, "OK %.1fMB" % sz))
+                  else:
+                      log("  MERGE FAIL", r.stderr.decode("utf-8", "ignore")[:300])
+                      report.append((name, "MERGE FAIL"))
+              except Exception as e:
+                  log("  EXCEPTION", type(e).__name__, str(e)[:200])
+                  log(traceback.format_exc()[:800])
+                  report.append((name, "EXCEPTION " + type(e).__name__))
 
-          print("==== REPORT ====", flush=True)
+          log("==== REPORT ====")
           for n, s in report:
-              print(n, s, flush=True)
+              log(n, s)
           PYEOF
           python3 /tmp/mirror.py
           echo "=== OUTPUT FILES ==="
-          ls -lh out/
+          ls -lh out/ || true
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
