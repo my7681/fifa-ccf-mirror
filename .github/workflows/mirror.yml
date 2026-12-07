@@ -1,0 +1,134 @@
+name: FIFA CCF Mirror
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Download and merge videos
+        run: |
+          cat > /tmp/mirror.py <<'PYEOF'
+          import json, os, subprocess, time
+          from urllib.request import Request, urlopen
+          from urllib.parse import urljoin
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          LIC = "1fc39ad0dde84595b53f6ae47bafd68c"
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+          VIDS = [
+              ("v2", "1761550", "CCF_Part2_5v3plusGK"),
+              ("v3", "1761551", "CCF_Part3_7v3plus4outside"),
+              ("v4", "1752438", "CCF_Part4_7v7plusGK"),
+          ]
+          BODY = json.dumps({"licenceKey": LIC, "portalid": "int", "streamType": "hls"}).encode()
+
+          def fetch(url, data=None, tries=6, timeout=60):
+              for i in range(tries):
+                  try:
+                      h = {"User-Agent": UA, "Accept": "*/*"}
+                      if data:
+                          h["Content-Type"] = "application/json"
+                      req = Request(url, data=data, headers=h)
+                      with urlopen(req, timeout=timeout) as r:
+                          return r.read()
+                  except Exception as e:
+                      print("  retry %d %s" % (i + 1, type(e).__name__), flush=True)
+                      time.sleep(3 + i * 2)
+              return b""
+
+          def get_segs(vid):
+              b = fetch("https://video.fifatrainingcentre.com/api/v2/content/%s/access/hls" % vid, BODY)
+              if not b:
+                  return None, "api fail"
+              master = json.loads(b.decode("utf-8", "ignore"))["data"]["stream"].replace("\\/", "/")
+              pl = fetch(master).decode("utf-8", "ignore")
+              lines = pl.splitlines()
+              u720 = None
+              for i, l in enumerate(lines):
+                  if "RESOLUTION=1280x720" in l:
+                      u720 = urljoin(master, lines[i + 1].strip())
+                      break
+              if not u720:
+                  return None, "no 720p"
+              p2 = fetch(u720).decode("utf-8", "ignore")
+              segs = [urljoin(u720, l.strip()) for l in p2.splitlines()
+                      if l.strip() and not l.startswith("#")]
+              return segs, None
+
+          def dl(args):
+              d, i, u = args
+              p = os.path.join(d, "s%03d.ts" % i)
+              if os.path.exists(p) and os.path.getsize(p) > 600 and open(p, "rb").read(1) == b"\x47":
+                  return i, "skip"
+              for k in range(6):
+                  b = fetch(u, timeout=45)
+                  if len(b) > 600 and b[:1] == b"\x47":
+                      with open(p, "wb") as f:
+                          f.write(b)
+                      return i, "ok"
+                  time.sleep(2 + k)
+              return i, "FAIL"
+
+          os.makedirs("out", exist_ok=True)
+          os.makedirs("work", exist_ok=True)
+          report = []
+          for name, vid, outname in VIDS:
+              print("==== %s v%s ====" % (name, vid), flush=True)
+              segs, err = get_segs(vid)
+              if not segs:
+                  print("  FAIL", err, flush=True)
+                  report.append((name, "FAIL " + err))
+                  continue
+              print("  segs=%d" % len(segs), flush=True)
+              d = os.path.join("work", name)
+              os.makedirs(d, exist_ok=True)
+              with ThreadPoolExecutor(max_workers=6) as ex:
+                  futs = [ex.submit(dl, (d, i, segs[i])) for i in range(len(segs))]
+                  bad = []
+                  for f in as_completed(futs):
+                      i, st = f.result()
+                      if st == "FAIL":
+                          bad.append(i)
+              print("  downloaded=%d failed=%d" % (len(segs) - len(bad), len(bad)), flush=True)
+              if bad:
+                  report.append((name, "FAIL segs %s" % bad[:10]))
+                  continue
+              cat = os.path.join(d, "concat.txt")
+              base = os.path.abspath(d).replace("\\", "/")
+              with open(cat, "w") as f:
+                  for i in range(len(segs)):
+                      f.write("file '%s/s%03d.ts'\n" % (base, i))
+              out = os.path.join("out", outname + ".mp4")
+              r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                                  "-i", cat, "-c", "copy", "-bsf:a", "aac_adtstoasc", out],
+                                 capture_output=True)
+              if r.returncode == 0 and os.path.exists(out):
+                  sz = os.path.getsize(out) / 1048576
+                  print("  MERGED %.1fMB" % sz, flush=True)
+                  report.append((name, "OK %.1fMB" % sz))
+              else:
+                  print("  MERGE FAIL", r.stderr.decode("utf-8", "ignore")[:300], flush=True)
+                  report.append((name, "MERGE FAIL"))
+
+          print("==== REPORT ====", flush=True)
+          for n, s in report:
+              print(n, s, flush=True)
+          PYEOF
+          python3 /tmp/mirror.py
+          echo "=== OUTPUT FILES ==="
+          ls -lh out/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ccf-videos
+          name: CCF videos
+          files: out/*.mp4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
