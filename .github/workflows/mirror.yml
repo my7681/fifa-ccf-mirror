@@ -1,4 +1,4 @@
-name: FIFA CCF Mirror
+name: FIFA IDR Mirror
 
 on:
   workflow_dispatch:
@@ -38,9 +38,10 @@ jobs:
           LIC = "1fc39ad0dde84595b53f6ae47bafd68c"
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
           VIDS = [
-              ("v2", "1761550", "CCF_Part2_5v3plusGK"),
-              ("v3", "1761551", "CCF_Part3_7v3plus4outside"),
-              ("v4", "1752438", "CCF_Part4_7v7plusGK"),
+              ("v1", "1482587", "IDR_V1_PassFollow_1v2"),
+              ("v2", "1482583", "IDR_V2_5v3to5v7"),
+              ("v3", "1482578", "IDR_V3_6v6_3zones"),
+              ("v4", "1482584", "IDR_V4_6v6_free"),
           ]
           BODY = json.dumps({"licenceKey": LIC, "portalid": "int", "streamType": "hls"}).encode()
 
@@ -60,7 +61,7 @@ jobs:
 
           def get_segs(vid):
               b = fetch("https://video.fifatrainingcentre.com/api/v2/content/%s/access/hls" % vid, BODY)
-              log("  api bytes=%d head=%s" % (len(b), b[:80]))
+              log("  api bytes=%d" % len(b))
               if not b:
                   return None, "api empty"
               try:
@@ -155,8 +156,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ccf-videos
-          name: CCF videos
+          tag_name: idr-videos
+          name: Idrissi videos
           files: out/*.mp4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
